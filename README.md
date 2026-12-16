@@ -6,7 +6,7 @@ Turn your Steam profile into a cultivator from a xianxia novel.
 
 Originally created as a fun SteamID generator, the project has grown into a persistent cultivation world where thousands of NPC cultivators live their own lives, develop relationships, and shape the world independently of the player.
 
-**Current Public version: v0.9.14 Late Alpha — The Living World Update**
+**Current Public version: v0.9.17 Late Alpha — The Living World Update (Visual battle part 1)**
 
 ## Features
 
