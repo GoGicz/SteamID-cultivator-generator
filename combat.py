@@ -372,6 +372,7 @@ def perform_battle(ids,key,profiles,rng=random,mode='Competitive'):
     if a['death'] or b['death']:raise logs.SteamError('The dead cannot duel.')
     storage.require_physical(ids[0],dangerous=mode!='Sparring',others=(ids[1],))
     if mode!='Sparring' and not duel_ready(*ids):raise logs.SteamError('These cultivators must wait one active-play minute before another competitive or lethal duel.')
+    presentation={side:{k:c.get(k) for k in ('name','realm','score','sect','sect_role','element')} for side,c in (('a',a),('b',b))}
     result=fight(a,b,rng);w,l=result['winner'],result['loser']
     wi,li=(ids[0],ids[1]) if w is a else (ids[1],ids[0])
     loot=resolve_loot(w,l,rng) if mode=='Lethal' else dict(stolen=None,nothing=False,found=None,blocked=False,missed=False)
@@ -400,4 +401,4 @@ def perform_battle(ids,key,profiles,rng=random,mode='Competitive'):
         if mode!='Sparring':db.execute('INSERT OR REPLACE INTO duel_cooldowns VALUES(?,?,?)',(*sorted(ids),storage.world_state()['day']+60/storage.world_state()['seconds_per_day']))
     for me,other,cid,prob,won in ((a,b,ids[0],result['p_a'],w is a),(b,a,ids[1],result['p_b'],w is b)):
         storage.add_activity(cid,dict(at=time.time(),type='duel',won=won,other=other['name'],other_realm=other['realm'],p=prob,rep=(change['gain'] if won else -change['loss']),upset=bool(result['upset']) and won,mode=mode,event=event))
-    return dict(a=a,b=b,info_a=info_a,info_b=info_b,result=result,story=story,loot=loot,change=change,mode=mode,event=event)
+    return dict(a=a,b=b,info_a=info_a,info_b=info_b,result=result,story=story,loot=loot,change=change,mode=mode,event=event,presentation=presentation)

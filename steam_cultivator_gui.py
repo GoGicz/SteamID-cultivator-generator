@@ -1765,6 +1765,160 @@ class SectPoliticsDashboard:
         self.resize()
 
 
+# ============================================================================
+# Retained-canvas duel presentation. No combat, RNG, persistence or timer rules.
+# ============================================================================
+class DuelArena:
+    def __init__(self,app):
+        self.app=app;self.ctk=app.ctk;self.alive=True;self.finished=False;self.data=None
+        self.job=None;self.elapsed=0.;self.speed=1.;self.phase=-1;self.last=time.monotonic()
+        self.window=self.ctk.CTkToplevel(app.root)
+        self.window.title('Duel arena · World paused');self.window.geometry('900x700')
+        self.window.minsize(700,620);self.window.transient(app.root)
+        self.window.protocol('WM_DELETE_WINDOW',self.request_close)
+        self.window.bind('<Destroy>',self.on_destroy,add='+')
+        self.title=self.ctk.CTkLabel(self.window,text='Preparing duel…',font=('Segoe UI',22,'bold'),text_color=ACCENT)
+        self.title.pack(pady=(16,4))
+        self.ctk.CTkLabel(self.window,text='Illustrative battle replay · World paused',text_color=MUTED).pack()
+        header=self.ctk.CTkFrame(self.window,fg_color='transparent');header.pack(fill='x',padx=20,pady=10)
+        header.grid_columnconfigure((0,1),weight=1,uniform='fighters')
+        self.labels=[]
+        for column in range(2):
+            cell=self.ctk.CTkFrame(header,fg_color=PANEL_2);cell.grid(row=0,column=column,sticky='nsew',padx=5)
+            name=self.ctk.CTkLabel(cell,text='Waiting…',font=('Segoe UI',18,'bold'),wraplength=320)
+            name.pack(fill='x',padx=12,pady=(10,4))
+            detail=self.ctk.CTkLabel(cell,text='',justify='center',wraplength=320)
+            detail.pack(fill='x',padx=12,pady=(0,10));self.labels.append((name,detail))
+        self.canvas=tk.Canvas(self.window,bg='#101824',highlightthickness=0,height=120)
+        self.canvas.pack(fill='both',expand=True,padx=24,pady=4)
+        c=self.canvas
+        self.mountains=[c.create_polygon(0,0,0,0,0,0,fill=color,outline='') for color in ('#172536','#1c3043')]
+        self.floor=c.create_oval(0,0,0,0,fill='#253345',outline='#506078',width=2)
+        self.ring=c.create_oval(0,0,0,0,outline='#405169',width=1)
+        self.people=[]
+        for color in ('#6fa5db','#cda960'):
+            self.people.append(dict(aura=c.create_oval(0,0,0,0,outline=color,width=2),
+                robe=c.create_polygon(0,0,0,0,0,0,fill=color,outline='#d4dde8',width=1),
+                head=c.create_oval(0,0,0,0,fill='#c8cbd0',outline='#e4e7ed'),
+                arm=c.create_line(0,0,0,0,fill=color,width=8),
+                blade=c.create_line(0,0,0,0,fill='#e9eef7',width=3),
+                sash=c.create_line(0,0,0,0,fill='#253345',width=5)))
+        self.streak=c.create_line(0,0,0,0,fill='#cce8ff',width=4,state='hidden')
+        self.sparks=[c.create_line(0,0,0,0,fill='#f1d99d',width=2,state='hidden') for _ in range(8)]
+        self.caption=self.ctk.CTkLabel(self.window,text='Resolving the duel…',font=('Segoe UI',16,'bold'))
+        self.caption.pack(pady=5)
+        self.log=self.ctk.CTkTextbox(self.window,height=110,wrap='word',fg_color=PANEL_2)
+        self.log.pack(fill='x',padx=24,pady=(4,8));self.set_log('The final report will show the actual outcome and consequences. No health or Qi values are simulated in this replay.')
+        controls=self.ctk.CTkFrame(self.window,fg_color='transparent');controls.pack(fill='x',padx=24,pady=(0,16))
+        self.normal=self.ctk.CTkButton(controls,text='Normal',width=100,command=lambda:self.set_speed(1))
+        self.normal.pack(side='left',padx=(0,6))
+        self.fast=self.ctk.CTkButton(controls,text='Fast ×3',width=100,command=lambda:self.set_speed(3))
+        self.fast.pack(side='left',padx=6)
+        self.skip_button=self.ctk.CTkButton(controls,text='Skip to Result',width=130,command=self.skip,state='disabled')
+        self.skip_button.pack(side='left',padx=6)
+        self.continue_button=self.ctk.CTkButton(controls,text='Continue',width=110,command=self.close,state='disabled')
+        self.continue_button.pack(side='right')
+        c.bind('<Configure>',self.resize)
+        self.window.grab_set();self.window.lift()
+        self.set_speed(1)
+
+    def set_log(self,text):
+        self.log.configure(state='normal');self.log.delete('1.0','end');self.log.insert('1.0',text);self.log.configure(state='disabled')
+
+    def set_speed(self,speed):
+        self.speed=speed
+        self.normal.configure(fg_color=ACCENT if speed==1 else PANEL_2)
+        self.fast.configure(fg_color=ACCENT if speed==3 else PANEL_2)
+
+    def resize(self,event=None):
+        if not self.alive:return
+        w=max(1,self.canvas.winfo_width());h=max(1,self.canvas.winfo_height())
+        self.canvas.coords(self.mountains[0],0,h*.65,w*.15,h*.12,w*.4,h*.65,w*.65,h*.05,w,h*.65)
+        self.canvas.coords(self.mountains[1],0,h*.72,w*.3,h*.3,w*.5,h*.65,w*.85,h*.25,w,h*.72)
+        self.canvas.coords(self.floor,w*.06,h*.64,w*.94,h*.98)
+        self.canvas.coords(self.ring,w*.12,h*.69,w*.88,h*.93)
+        for name,detail in self.labels:
+            name.configure(wraplength=max(220,w/2-38));detail.configure(wraplength=max(220,w/2-38))
+        self.pose()
+
+    def play(self,data,selected=None):
+        self.data=data
+        self.sides=['b','a'] if selected and data.get('ids',[None,None])[1]==selected else ['a','b']
+        self.winner=self.sides.index(data['winner_side'])
+        self.title.configure(text=data.get('mode','Competitive')+' duel')
+        for (name,detail),side in zip(self.labels,self.sides):
+            c=data.get('presentation',{}).get(side,data[side])
+            name.configure(text=c['name'])
+            detail.configure(text=f"Realm: {c['realm']}  |  Power: {c['score']:,.0f}\nSect: {c['sect']}\nRole: {c.get('sect_role') or 'Unaffiliated'}")
+        self.skip_button.configure(state='normal');self.last=time.monotonic();self.tick()
+
+    def pose(self):
+        import math
+        w=max(1,self.canvas.winfo_width());h=max(1,self.canvas.winfo_height());scale=min(w/800,h/260)
+        phase=min(5,int(self.elapsed));fraction=self.elapsed-int(self.elapsed)
+        active=0 if phase==1 else 1 if phase==2 else getattr(self,'winner',0) if phase==4 else -1
+        pulse=math.sin(math.pi*fraction) if not self.finished else 0
+        for i,items in enumerate(self.people):
+            direction=1 if i==0 else -1;x=w*(.25 if i==0 else .75)
+            if i==active:x+=direction*w*.13*pulse
+            y=h*.83;s=scale;c=self.canvas
+            c.coords(items['aura'],x-45*s,y-135*s,x+45*s,y+8*s)
+            c.coords(items['robe'],x-17*s,y-83*s,x+17*s,y-83*s,x+32*s,y,x-32*s,y)
+            c.coords(items['head'],x-13*s,y-115*s,x+13*s,y-89*s)
+            c.coords(items['arm'],x,y-74*s,x+direction*38*s,y-60*s)
+            c.coords(items['blade'],x+direction*38*s,y-60*s,x+direction*(65+18*pulse)*s,y-(108 if self.finished and i==getattr(self,'winner',0) else 84)*s)
+            c.coords(items['sash'],x-20*s,y-48*s,x+20*s,y-48*s)
+        effect=phase in (1,2,3,4) and not self.finished
+        self.canvas.itemconfigure(self.streak,state='normal' if effect else 'hidden')
+        if effect:self.canvas.coords(self.streak,w*.42,h*.38,w*.58,h*.63)
+        for j,spark in enumerate(self.sparks):
+            self.canvas.itemconfigure(spark,state='normal' if effect and fraction>.3 else 'hidden')
+            angle=j*math.pi/4;r=(12+22*pulse)*scale
+            self.canvas.coords(spark,w*.5+math.cos(angle)*r,h*.5+math.sin(angle)*r,w*.5+math.cos(angle)*r*1.6,h*.5+math.sin(angle)*r*1.6)
+
+    def tick(self):
+        self.job=None
+        if not self.alive or self.finished:return
+        try:
+            now=time.monotonic();self.elapsed+=min(.15,max(0,now-self.last))*self.speed;self.last=now
+            phase=int(self.elapsed)
+            if phase>=5:self.skip();return
+            if phase!=self.phase:
+                self.phase=phase
+                self.caption.configure(text=('The cultivators face each other','A sweeping exchange','An answering flourish','Their techniques clash','The decisive exchange')[phase])
+            self.pose();self.job=self.window.after(33,self.tick)
+        except Exception:
+            self.close(force=True);raise
+
+    def skip(self):
+        if not self.alive or not self.data or self.finished:return
+        self.cancel_timer();self.finished=True;self.elapsed=5
+        self.caption.configure(text=self.data['result']['winner']['name']+' wins',text_color=GOOD)
+        self.set_log(self.data['story']);self.pose()
+        self.skip_button.configure(state='disabled');self.continue_button.configure(state='normal')
+
+    def cancel_timer(self):
+        if self.job:
+            try:self.window.after_cancel(self.job)
+            except tk.TclError:pass
+            self.job=None
+
+    def request_close(self):
+        if self.data:self.skip();self.close()
+
+    def close(self,force=False):
+        if not self.alive or (not force and not self.finished):return
+        self.alive=False;self.cancel_timer()
+        try:
+            SectPoliticsDashboard.cancel_owned_timers(self.window)
+            self.window.grab_release();self.window.destroy()
+        finally:self.app.end_duel_presentation(self)
+
+    def on_destroy(self,event):
+        if event.widget==self.window and self.alive:
+            self.alive=False;self.cancel_timer();self.app.end_duel_presentation(self)
+
+
 class App:
     """The window. It only builds widgets and calls the Controller on a worker thread."""
 
@@ -2069,13 +2223,13 @@ class App:
         self.political_button.pack(before=self.tabs,fill='x',padx=16)
         def present():
             if getattr(self,'_closing',False) or self._political_key!=key or self.controller.selected()!=sid:return
-            if self.working:
+            if self.working or getattr(self,'_duel_arena',None):
                 self.root.after(250,present)
             else:self.open_political_event()
         present()
 
     def open_political_event(self):
-        if self.working:return
+        if self.working or getattr(self,'_duel_arena',None):return
         sid,notice=self._political_key
         if not notice or sid!=self.controller.selected():return
         def show(data):
@@ -2256,6 +2410,7 @@ class App:
         return now-self._paused_seconds
 
     def toggle_world_pause(self):
+        if getattr(self,'_duel_arena',None):return
         if not getattr(self.controller,'world_clock',None):return
         now=storage.active_play_time()
         if self._pause_started is None:
@@ -2443,6 +2598,8 @@ class App:
             if self.tabs.get()=='World' and self.world_views.get()=='Map': self.draw_region()
     def close_world(self):
         self._closing = True
+        arena=getattr(self,'_duel_arena',None)
+        if arena:arena.close(force=True)
         if self.working or getattr(self,'_world_tick_running',False):
             self.root.after(100,self.close_world);return
         clock = getattr(getattr(self,'controller',None),'world_clock',None)
@@ -3288,6 +3445,7 @@ class App:
             self.root.after_idle(self.retry_world_refresh)
 
     def set_buttons(self, state):
+        if getattr(self,'_duel_arena',None):state='disabled'
         random_button = getattr(self, "random_local_button", None)
         if random_button is not None:
             random_button.configure(state=state)
@@ -4147,16 +4305,54 @@ class App:
                               text_color=GOOD)
 
     def do_duel(self):
+        if self.working or getattr(self,'_duel_arena',None) or getattr(self,'_closing',False):return
         a, b = (e.get() for e in self.duel_entries)
         mode=self.duel_kind.get()
         if mode=="Lethal" and not messagebox.askyesno("Lethal duel", "The loser has a 15% chance of death; survivors are injured. Proceed?",parent=self.root):return
-        self.run_async("The duel begins...", lambda: self.controller.duel(a, b,mode=mode),
-                       self.show_duel, self.show_duel_error)
+        self._duel_owns_pause=self._pause_started is None
+        if self._duel_owns_pause:self._pause_started=storage.active_play_time()
+        try:
+            self._duel_arena=DuelArena(self);self.set_buttons('disabled')
+            self.pause_button.configure(text='Battle paused')
+        except Exception:
+            self.end_duel_presentation(None);raise
+        def launch():
+            self._duel_launch_job=None
+            if getattr(self,'_closing',False) or not getattr(self,'_duel_arena',None):return
+            # Let an already-running world batch finish before resolving the duel.
+            if getattr(self,'_world_tick_running',False):
+                self._duel_launch_job=self.root.after(30,launch);return
+            self.run_async("The duel begins...",lambda:self.controller.duel(a,b,mode=mode),self.show_duel,self.show_duel_error)
+        launch()
+
+    def end_duel_presentation(self,arena):
+        if arena is not None and getattr(self,'_duel_arena',None) is not arena:return
+        self._duel_arena=None
+        job=getattr(self,'_duel_launch_job',None)
+        if job:
+            try:self.root.after_cancel(job)
+            except tk.TclError:pass
+            self._duel_launch_job=None
+        if getattr(self,'_duel_owns_pause',False):
+            self._paused_seconds+=max(0,storage.active_play_time()-self._pause_started)
+            self._pause_started=None;self._duel_owns_pause=False
+        if not getattr(self,'_closing',False) and self.widget_alive(self.root):
+            self.pause_button.configure(text='Resume simulation' if self._pause_started is not None else 'Pause simulation')
+            self.set_buttons('disabled' if self.working else 'normal')
 
     def show_duel_error(self, message):
+        arena=getattr(self,'_duel_arena',None)
+        if arena:arena.close(force=True)
         self.say(self.duel_area, message, BAD, 30)
 
-    def show_duel(self, d):
+    def show_duel(self,d):
+        try:self._show_duel_result(d)
+        except Exception:
+            arena=getattr(self,'_duel_arena',None)
+            if arena:arena.close(force=True)
+            raise
+
+    def _show_duel_result(self, d):
         result=d['result']
         entries=[]
         for side in ('a','b'):
@@ -4169,6 +4365,11 @@ class App:
         self.duel_area.show(entries,(d['story'],d['report']))
 
         self.status.configure(text=f"{result['winner']['name']} wins the duel.", text_color=GOOD)
+        arena=getattr(self,'_duel_arena',None)
+        if arena:
+            try:arena.play(d,self.controller.selected())
+            except Exception:
+                arena.close(force=True);raise
 
     def copy_duel_report(self,_):
         self.root.clipboard_clear()

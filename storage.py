@@ -1085,7 +1085,7 @@ def _open_world(cache=None):
     try:
         db.execute("PRAGMA foreign_keys=ON")
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version > 9:
+        if version > 10:
             raise logs.SteamError("This world was saved by a newer game version. Please upgrade the game.")
         if version == 0:
             db.execute("BEGIN IMMEDIATE")
@@ -1101,7 +1101,7 @@ def _open_world(cache=None):
                     "CREATE TABLE IF NOT EXISTS npcs(id TEXT PRIMARY KEY REFERENCES profiles(id),next_day REAL NOT NULL,activity TEXT NOT NULL,location TEXT NOT NULL,steps INTEGER NOT NULL DEFAULT 0)",
                     "CREATE INDEX IF NOT EXISTS npc_schedule ON npcs(next_day)",
                     "CREATE TABLE IF NOT EXISTS simulation_lease(id INTEGER PRIMARY KEY CHECK(id=1),owner TEXT NOT NULL,expires REAL NOT NULL)",
-                    "CREATE TABLE IF NOT EXISTS relationships(player TEXT NOT NULL REFERENCES profiles(id),npc TEXT NOT NULL REFERENCES profiles(id),trust INTEGER NOT NULL DEFAULT 0,last_day INTEGER NOT NULL DEFAULT -1,PRIMARY KEY(player,npc))",
+                    "CREATE TABLE IF NOT EXISTS relationships(player TEXT NOT NULL REFERENCES profiles(id),npc TEXT NOT NULL REFERENCES profiles(id),trust INTEGER NOT NULL DEFAULT 0,last_day INTEGER NOT NULL DEFAULT -1,PRIMARY KEY(player,npc)) WITHOUT ROWID",
                     "CREATE TABLE IF NOT EXISTS conversations(id INTEGER PRIMARY KEY,player TEXT NOT NULL REFERENCES profiles(id),npc TEXT NOT NULL REFERENCES profiles(id),day REAL NOT NULL,topic TEXT NOT NULL,reply TEXT NOT NULL)",
                     "CREATE INDEX IF NOT EXISTS conversation_pair ON conversations(player,npc,id DESC)",
                 ):
@@ -1156,6 +1156,10 @@ def _open_world(cache=None):
             id INTEGER PRIMARY KEY CHECK(id=1), actor TEXT NOT NULL, cooldown REAL NOT NULL,
             skip_until REAL NOT NULL, first_tick INTEGER NOT NULL)""")
         _apply_retention_policy(db,path)
+        # Fresh worlds use the compact layout immediately. Existing rowid worlds
+        # stay readable; their bulk conversion is an explicit offline operation.
+        if db.execute('PRAGMA user_version').fetchone()[0]==9 and _relationships_clustered(db):
+            db.execute('PRAGMA user_version=10')
         return db
     except BaseException:
         db.rollback()
@@ -1223,7 +1227,7 @@ def world_snapshot():
         try:
             db.row_factory=sqlite3.Row
             db.execute('BEGIN')
-            if db.execute('PRAGMA user_version').fetchone()[0]==9:
+            if db.execute('PRAGMA user_version').fetchone()[0] in (9,10):
                 key=os.path.normcase(os.path.abspath(database_path(cache)))
                 _world_local.active=(str(path),db,key)
                 acquired=time.monotonic()
@@ -1574,11 +1578,11 @@ class WorldClock:
         samples=getattr(self,'_performance_samples',{'batches':0,'npc_decisions':0,'events':0,'elapsed':0,'maximum':0})
         samples['batches']+=1;samples['elapsed']+=duration;samples['maximum']=max(samples['maximum'],duration)
         for key in ('npc_decisions','events'):samples[key]+=metrics.get(key,0)
-        for key in ('retention_jobs','retention_removed','retention_ms','news_delivered'):
+        for key in ('retention_jobs','retention_removed','retention_ms','news_delivered','traveler_reports'):
             samples[key]=samples.get(key,0)+metrics.get(key,0)
         if time.monotonic()-getattr(self,'_last_performance_note',0)>=30:
             logs.metric('Simulation',batches=samples['batches'],npc_decisions=samples['npc_decisions'],events=samples['events'],work_ms=round(samples['elapsed']*1000,2),max_batch_ms=round(samples['maximum']*1000,2),pending_seconds=round(result['pending_seconds'],2))
-            logs.metric('Retention',jobs=samples['retention_jobs'],reports_received=samples['news_delivered'],reports_removed=samples['retention_removed'],work_ms=round(samples['retention_ms'],2),oldest_due_days=round(metrics.get('retention_oldest_days',0),3))
+            logs.metric('Retention',jobs=samples['retention_jobs'],reports_received=samples['news_delivered'],traveler_reports=samples['traveler_reports'],reports_removed=samples['retention_removed'],work_ms=round(samples['retention_ms'],2),oldest_due_days=round(metrics.get('retention_oldest_days',0),3))
             self._last_performance_note=time.monotonic()
             samples={'batches':0,'npc_decisions':0,'events':0,'elapsed':0,'maximum':0}
         self._performance_samples=samples
@@ -2141,6 +2145,75 @@ def compact_world_copy(destination,cache=None):
         if stage.exists():stage.unlink()
 
 
+def _relationships_clustered(db):
+    row=db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='relationships'").fetchone()
+    return bool(row and 'WITHOUT ROWID' in row[0].upper())
+
+
+def _convert_relationships(db):
+    """Private-copy migration only. All rows, values and indexes survive atomically."""
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        version=db.execute('PRAGMA user_version').fetchone()[0]
+        if version not in (9,10):raise logs.SteamError('Upgrade this world to v0.9.15 before converting relationship storage.')
+        if _relationships_clustered(db):
+            db.execute('PRAGMA user_version=10');db.commit();return False
+        if version==10:raise logs.SteamError('Invalid schema-10 relationship layout; restore a validated backup.')
+        expected=['player','npc','trust','last_day','respect','fear','hostility','known_location']
+        if [r[1] for r in db.execute('PRAGMA table_info(relationships)')]!=expected:
+            raise logs.SteamError('Unexpected relationship columns; conversion stopped without changing the source.')
+        # Avoid destructive DROP semantics if a future extension adds inbound FKs.
+        for (table,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table'").fetchall():
+            quoted='"'+table.replace('"','""')+'"'
+            if any(r[2]=='relationships' for r in db.execute('PRAGMA foreign_key_list('+quoted+')')):
+                raise logs.SteamError('A table references relationships; this migration needs updating first.')
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND lower(sql) LIKE '%relationships%'").fetchone():
+            raise logs.SteamError('Custom relationship triggers are unsupported; the original remains unchanged.')
+        indexes=[r[0] for r in db.execute("SELECT sql FROM sqlite_schema WHERE type='index' AND tbl_name='relationships' AND sql IS NOT NULL")]
+        db.execute("""CREATE TABLE relationships_compact(
+            player TEXT NOT NULL REFERENCES profiles(id),npc TEXT NOT NULL REFERENCES profiles(id),
+            trust INTEGER NOT NULL DEFAULT 0,last_day INTEGER NOT NULL DEFAULT -1,
+            respect INTEGER NOT NULL DEFAULT 0,fear INTEGER NOT NULL DEFAULT 0,
+            hostility INTEGER NOT NULL DEFAULT 0,known_location TEXT,PRIMARY KEY(player,npc)) WITHOUT ROWID""")
+        db.execute('INSERT INTO relationships_compact SELECT * FROM relationships ORDER BY player,npc')
+        # Streaming comparison bounds RAM and checks every value before dropping
+        # the old table, including directional identity and historical dates.
+        left=db.execute('SELECT * FROM relationships ORDER BY player,npc')
+        right=db.execute('SELECT * FROM relationships_compact ORDER BY player,npc')
+        while True:
+            a=left.fetchmany(2048);b=right.fetchmany(2048)
+            if a!=b:raise logs.SteamError('Relationship copy mismatch; conversion rolled back.')
+            if not a:break
+        left.close();right.close()
+        db.execute('DROP TABLE relationships')
+        db.execute('ALTER TABLE relationships_compact RENAME TO relationships')
+        for sql in indexes:db.execute(sql)
+        db.execute('PRAGMA user_version=10');db.commit();return True
+    except BaseException:
+        db.rollback();raise
+
+
+def relationship_world_copy(destination,cache=None):
+    """Convert a consistent backup, validate and compact it; never replace source."""
+    source=database_path(cache).resolve();destination=Path(destination).resolve()
+    if destination.exists():raise logs.SteamError('Choose a new output filename; existing files are never overwritten.')
+    if not source.is_file():raise logs.SteamError('No world.db was found in that cache.')
+    with tempfile.TemporaryDirectory(prefix='world-relationships-',dir=destination.parent) as folder:
+        copied=Path(folder)/'world.db'
+        with contextlib.closing(sqlite3.connect(source.as_uri()+'?mode=ro',uri=True)) as src:
+            # Keep the lease check and backup on one committed read snapshot.
+            src.execute('BEGIN')
+            lease=src.execute('SELECT expires FROM simulation_lease WHERE id=1').fetchone()
+            if lease and lease[0]>time.time():raise logs.SteamError('Close the game and editor before converting relationship storage.')
+            with contextlib.closing(sqlite3.connect(copied)) as backup:src.backup(backup)
+        with contextlib.closing(sqlite3.connect(copied,isolation_level=None)) as db:
+            db.execute('PRAGMA foreign_keys=ON')
+            changed=_convert_relationships(db)
+        result=compact_world_copy(destination,folder)
+        result.update(original_bytes=source.stat().st_size,relationships_converted=changed,schema_version=10)
+        return result
+
+
 def optimize_world_copy(destination,cache=None):
     """Finish retention on a private SQLite backup, then publish a compact copy."""
     source=database_path(cache).resolve();destination=Path(destination).resolve()
@@ -2230,6 +2303,9 @@ if __name__=='__main__':
     action=parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--compact-copy',help='Compact the current data into a new output database. Close the game/editor first.')
     action.add_argument('--optimize-copy',help='Finish retention on a private backup and produce a validated compact database. Close the game/editor first.')
+    action.add_argument('--relationships-copy',help='Losslessly convert relationships into a new validated compact world. Close the game/editor first.')
     parser.add_argument('--cache',default=CACHE_DIR,help='Folder containing world.db')
     args=parser.parse_args()
-    print(json.dumps((optimize_world_copy(args.optimize_copy,args.cache) if args.optimize_copy else compact_world_copy(args.compact_copy,args.cache)),indent=2))
+    if args.relationships_copy:
+        print(json.dumps(relationship_world_copy(args.relationships_copy,args.cache),indent=2))
+    else:print(json.dumps((optimize_world_copy(args.optimize_copy,args.cache) if args.optimize_copy else compact_world_copy(args.compact_copy,args.cache)),indent=2))

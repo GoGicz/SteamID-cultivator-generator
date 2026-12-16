@@ -637,6 +637,10 @@ def talk_to_cultivator(player_id,npc_id,topic):
         db.execute('INSERT INTO relationships(player,npc,trust,last_day) VALUES(?,?,?,?) ON CONFLICT(player,npc) DO UPDATE SET trust=excluded.trust,last_day=excluded.last_day',
                    (player_id,npc_id,trust,last))
         db.execute('UPDATE relationships SET known_location=? WHERE player=? AND npc=?',(storage.presence(npc_id)['name'],player_id,npc_id))
+        if topic == 'World news':
+            share_traveler_news(db,npc_id,player_id,day)
+            share_traveler_news(db,player_id,npc_id,day)
+            trust=db.execute('SELECT trust FROM relationships WHERE player=? AND npc=?',(player_id,npc_id)).fetchone()[0]
         db.execute('INSERT INTO conversations(player,npc,day,topic,reply) VALUES(?,?,?,?,?)',(player_id,npc_id,day,topic,reply))
         # Remember trust permanently; keep a bounded transcript for each relationship.
         db.execute('DELETE FROM conversations WHERE player=? AND npc=? AND id NOT IN (SELECT id FROM conversations WHERE player=? AND npc=? ORDER BY id DESC LIMIT 30)',
@@ -869,7 +873,7 @@ def record_world_action(kind,title,summary,actors,*,subject=None,outcome='',impo
             victim_ids={sid for sid,c in actors if outcome=='death' or sid!=(subject or first)}
             if any(r['id'] in victim_ids and (r['realm']>=6 or r['office'] in ('Sect Master','Acting Master','Elder')) for r in snapshots):importance=max(importance,3)
         event=storage.world_event(kind,title,summary,actors=[a[0] for a in actors],sects=[r['sect'] for r in snapshots if r['sect']],location=label,visibility='local',importance=importance)
-        facts=dict(actors=snapshots,subject=subject or first,outcome=outcome,location=location)
+        facts=dict(actors=snapshots,subject=subject or first,outcome=outcome,location=location,regional_news=True)
         db.execute('INSERT INTO event_facts VALUES(?,?)',(event,json.dumps(facts)))
         witnesses={r[0] for r in db.execute('SELECT p.actor FROM positions p LEFT JOIN journeys j ON j.actor=p.actor JOIN profiles x ON x.id=p.actor WHERE p.location=? AND j.actor IS NULL AND json_extract(x.data,\'$.life.dead\') IS NULL',(location,))} if location else set()
         # Routine errands attract a few onlookers, not every resident of a town.
@@ -877,13 +881,11 @@ def record_world_action(kind,title,summary,actors,*,subject=None,outcome='',impo
         witnesses.update(a[0] for a in actors)
         for observer in witnesses:learn_event(db,event,observer,day,'Witnessed',facts)
         if importance>=2 and location:
-            # Ordinary news stays regional or reaches the participants' sects.
-            # Exceptional achievements and major events still travel worldwide.
+            # New reports start only in the event's region. Physical travelers
+            # can later share known reports through ordinary social interactions.
             district=db.execute('SELECT district FROM locations WHERE id=?',(location,)).fetchone()[0]
-            sects={r['sect'] for r in snapshots if r['sect']}
-            for place in db.execute('SELECT id,district,sect_id FROM locations WHERE id<>?',(location,)):
-                if importance<3 and outcome!='upset' and place['district']!=district and place['sect_id'] not in sects:continue
-                delay=(.4 if place['district']==district else 2)+random.Random(str(event)+place['id']).random()
+            for place in db.execute('SELECT id FROM locations WHERE district=? AND id<>?',(district,location)):
+                delay=.4+random.Random(str(event)+place['id']).random()
                 db.execute('INSERT INTO news_queue VALUES(?,?,?)',(event,place['id'],day+delay))
         if importance>=3:
             gate=db.execute('SELECT next_major FROM living_meta').fetchone()[0]
@@ -947,6 +949,39 @@ def spread_news(db,day):
         if not remaining:break
     metrics=getattr(storage._world_local,'batch_metrics',None)
     if metrics is not None:metrics['news_delivered']=metrics.get('news_delivered',0)+128-remaining
+
+
+def share_traveler_news(db,speaker,listener,day):
+    """At most two recent reports per meeting; no arrival broadcast or new ledger."""
+    if speaker==listener:return 0
+    # Authoritative presence is checked inside the action transaction. A journey's
+    # stored origin is not physical presence, even if both origin IDs match.
+    present=db.execute("""SELECT p.actor,p.location FROM positions p JOIN profiles x ON x.id=p.actor
+        WHERE p.actor IN (?,?) AND NOT EXISTS(SELECT 1 FROM journeys j WHERE j.actor=p.actor)
+        AND json_extract(x.data,'$.life.dead') IS NULL""",(speaker,listener)).fetchall()
+    if len(present)!=2 or present[0]['location']!=present[1]['location']:return 0
+    # The existing (actor,event) primary-key index supplies a bounded recent window.
+    # Never scan/sort an actor's lifetime memories or create a second rumor ledger.
+    recent=db.execute("""SELECT e.id,e.day,e.importance,f.facts FROM
+        (SELECT event FROM event_knowledge WHERE actor=? ORDER BY event DESC LIMIT 32) k
+        JOIN world_events e ON e.id=k.event JOIN event_facts f ON f.event=e.id
+        WHERE e.day BETWEEN ? AND ? AND e.importance>=2 AND e.visibility IN ('local','public')
+        AND NOT EXISTS(SELECT 1 FROM event_archives a WHERE a.event=e.id)
+        AND NOT EXISTS(SELECT 1 FROM event_knowledge seen WHERE seen.actor=? AND seen.event=e.id)
+        ORDER BY e.importance DESC,e.day DESC,e.id DESC""",
+        (speaker,day-storage.NEWS_ARCHIVE_DAYS,day,listener)).fetchall()
+    shared=0
+    for row in recent:
+        facts=json.loads(row['facts'])
+        # Legacy queues keep their old semantics; private political/sect records
+        # and unsupported event types never become traveler rumors accidentally.
+        if not facts.get('regional_news'):continue
+        learn_event(db,row['id'],listener,day,'Local report',facts)
+        shared+=1
+        if shared==2:break
+    metrics=getattr(storage._world_local,'batch_metrics',None)
+    if metrics is not None:metrics['traveler_reports']=metrics.get('traveler_reports',0)+shared
+    return shared
 
 
 def known_news(actor,limit=5):
@@ -1115,6 +1150,8 @@ def _npc_step(row,seed):
                 if not any(peer_weights):peer_weights=[1]*len(peers);action='Socializing'
                 other=rng.choices(peers,weights=peer_weights)[0]['id']
                 if action=='Socializing':
+                    share_traveler_news(db,sid,other,day)
+                    share_traveler_news(db,other,sid,day)
                     db.execute('INSERT OR IGNORE INTO relationships(player,npc) VALUES(?,?)',(sid,other))
                     db.execute('UPDATE relationships SET trust=min(100,trust+1),last_day=? WHERE player=? AND npc=?',(int(day),sid,other))
                 elif not storage.injury_state(other):
